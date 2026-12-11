@@ -51,6 +51,14 @@ para que no haya acople.
   solo se toma el audio). Algunas apps de música bloquean que su audio sea capturado.
 - El APK ahora va firmado con una llave fija, así que se instala encima de la versión anterior.
 
+## Novedades de la versión 1.2
+
+- **Conexión fija al hotspot:** en el teléfono que se conecta, elige "Me conecto" y escribe el
+  nombre y la contraseña del hotspot. La app pide esa red ella misma, sin exigir internet, y
+  ata el audio a ella: Android ya no la suelta ni manda el audio por datos móviles cuando no hay
+  cobertura. Si la señal se pierde, la app vuelve a pedir la red sola.
+- **Diseño nuevo:** tema oscuro, botón principal, indicadores de estado por color e ícono propio.
+
 ## Pendiente
 
 - Compartir la música con el otro teléfono.

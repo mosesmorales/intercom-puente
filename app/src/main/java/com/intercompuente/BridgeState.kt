@@ -13,6 +13,8 @@ object BridgeState {
     @Volatile var route: String = "-"
     @Volatile var peer: String = "-"
     @Volatile var wifi: String = "-"
+    @Volatile var wifiOk: Boolean = false
+    @Volatile var lastRxMs: Long = 0
     @Volatile var myIps: String = "-"
     @Volatile var tx: Long = 0
     @Volatile var rx: Long = 0

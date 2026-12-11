@@ -26,6 +26,8 @@ class BridgeService : Service() {
         const val ACTION_STOP = "com.intercompuente.STOP"
         const val ACTION_MUSIC_OFF = "com.intercompuente.MUSIC_OFF"
         const val EXTRA_PEER = "peer"
+        const val EXTRA_SSID = "ssid"
+        const val EXTRA_PASS = "pass"
         const val EXTRA_MP_CODE = "mp_code"
         const val EXTRA_MP_DATA = "mp_data"
         private const val CHANNEL_ID = "bridge"
@@ -95,9 +97,11 @@ class BridgeService : Service() {
             val b = Bridge(applicationContext) { stopSelf() }
             bridge = b
             val ip = intent?.getStringExtra(EXTRA_PEER)
+            val ssid = intent?.getStringExtra(EXTRA_SSID)
+            val pass = intent?.getStringExtra(EXTRA_PASS)
             val p = mp
             Thread {
-                b.start(ip)
+                b.start(ip, ssid, pass)
                 if (p != null) b.startMusic(p)
             }.start()
         } else if (mp != null) {

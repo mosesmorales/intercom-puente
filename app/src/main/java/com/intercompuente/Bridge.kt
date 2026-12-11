@@ -16,8 +16,12 @@ import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.net.NetworkRequest
+import android.net.LinkProperties
 import android.net.wifi.WifiManager
+import android.net.wifi.WifiNetworkSpecifier
 import android.os.Build
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import java.net.DatagramPacket
@@ -77,6 +81,11 @@ class Bridge(private val ctx: Context, private val onFatal: () -> Unit) {
     private var focusRequest: AudioFocusRequest? = null
     private var prevVoiceVolume = -1
     private var netCallback: ConnectivityManager.NetworkCallback? = null
+    private val mainHandler = Handler(Looper.getMainLooper())
+    @Volatile private var boundNet: Network? = null
+    @Volatile private var hotspotSsid: String = ""
+    @Volatile private var hotspotPass: String = ""
+    private val retryRequest = Runnable { if (running && boundNet == null) requestHotspot() }
 
     /** Avisa cuando se conecta o desconecta un dispositivo de audio (p. ej. el intercom). */
     private val deviceCallback = object : AudioDeviceCallback() {
@@ -92,9 +101,12 @@ class Bridge(private val ctx: Context, private val onFatal: () -> Unit) {
     // ---------------------------------------------------------------- ciclo de vida
 
     @Synchronized
-    fun start(manualIp: String?) {
+    fun start(manualIp: String?, ssid: String? = null, pass: String? = null) {
         if (running) return
         running = true
+        hotspotSsid = ssid?.trim() ?: ""
+        hotspotPass = pass ?: ""
+        BridgeState.lastRxMs = 0
         BridgeState.running = true
         BridgeState.error = ""
         BridgeState.tx = 0
@@ -107,7 +119,6 @@ class Bridge(private val ctx: Context, private val onFatal: () -> Unit) {
             try {
                 audioManager.registerAudioDeviceCallback(deviceCallback, null)
             } catch (e: Exception) { }
-            holdWifiNetwork()
             refreshLocal()
 
             if (!manualIp.isNullOrBlank()) {
@@ -119,17 +130,8 @@ class Bridge(private val ctx: Context, private val onFatal: () -> Unit) {
             }
             peer?.let { BridgeState.peer = (it.hostAddress ?: "?") + if (pinned) " (fija)" else "" }
 
-            audioSocket = DatagramSocket(null as SocketAddress?).apply {
-                reuseAddress = true
-                bind(InetSocketAddress(AUDIO_PORT))
-                soTimeout = 500
-            }
-            helloSocket = DatagramSocket(null as SocketAddress?).apply {
-                reuseAddress = true
-                bind(InetSocketAddress(DISCOVERY_PORT))
-                broadcast = true
-                soTimeout = 500
-            }
+            openSockets(null)
+            holdWifiNetwork()
 
             launch("capture") { captureLoop() }
             launch("receive") { receiveLoop() }
@@ -153,6 +155,7 @@ class Bridge(private val ctx: Context, private val onFatal: () -> Unit) {
         BridgeState.running = false
 
         stopMusicInternal()
+        mainHandler.removeCallbacks(retryRequest)
 
         try { audioSocket?.close() } catch (e: Exception) { }
         try { helloSocket?.close() } catch (e: Exception) { }
@@ -226,23 +229,37 @@ class Bridge(private val ctx: Context, private val onFatal: () -> Unit) {
     }
 
     /**
-     * Pide a Android una red Wi-Fi y la mantiene "en uso". Así el sistema no la da de baja
-     * por considerarla innecesaria (típico de un hotspot sin internet) mientras el puente corre.
+     * Teléfono que se conecta: si se configuró el nombre y la contraseña del hotspot, la app pide
+     * esa red ella misma (sin exigir internet) y ata el audio a ella. Así Android no la suelta
+     * cuando no hay datos ni cobertura, ni manda el audio por datos móviles.
+     * Teléfono que comparte el hotspot (o sin datos del hotspot): solo mantiene el Wi-Fi en uso.
      */
     private fun holdWifiNetwork() {
-        BridgeState.wifi = "sin red Wi-Fi cliente (normal si este teléfono es el hotspot)"
+        if (hotspotSsid.isNotEmpty() && Build.VERSION.SDK_INT >= 29) {
+            requestHotspot()
+        } else {
+            holdAnyWifi()
+        }
+    }
+
+    private fun holdAnyWifi() {
+        BridgeState.wifi = "compartiendo hotspot"
+        BridgeState.wifiOk = true
         try {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             val req = NetworkRequest.Builder()
                 .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
                 .build()
             val cb = object : ConnectivityManager.NetworkCallback() {
                 override fun onAvailable(network: Network) {
-                    BridgeState.wifi = "conectado"
+                    BridgeState.wifi = "conectado por Wi-Fi"
+                    BridgeState.wifiOk = true
                 }
 
                 override fun onLost(network: Network) {
-                    BridgeState.wifi = "se perdió, esperando reconexión..."
+                    BridgeState.wifi = "Wi-Fi perdido, esperando reconexión..."
+                    BridgeState.wifiOk = false
                 }
             }
             cm.requestNetwork(req, cb)
@@ -252,13 +269,103 @@ class Bridge(private val ctx: Context, private val onFatal: () -> Unit) {
         }
     }
 
+    private fun requestHotspot() {
+        if (Build.VERSION.SDK_INT < 29) return
+        releaseWifiNetwork()
+        BridgeState.wifi = "buscando \"$hotspotSsid\"..."
+        BridgeState.wifiOk = false
+        try {
+            val sb = WifiNetworkSpecifier.Builder().setSsid(hotspotSsid)
+            if (hotspotPass.isNotEmpty()) sb.setWpa2Passphrase(hotspotPass)
+            val req = NetworkRequest.Builder()
+                .addTransportType(NetworkCapabilities.TRANSPORT_WIFI)
+                .removeCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+                .setNetworkSpecifier(sb.build())
+                .build()
+            val cb = object : ConnectivityManager.NetworkCallback() {
+                override fun onAvailable(network: Network) {
+                    boundNet = network
+                    mainHandler.removeCallbacks(retryRequest)
+                    BridgeState.wifi = "fijo a \"$hotspotSsid\""
+                    BridgeState.wifiOk = true
+                    try {
+                        openSockets(network)
+                    } catch (e: Exception) {
+                        BridgeState.error = "Red: ${e.message}"
+                    }
+                }
+
+                override fun onLinkPropertiesChanged(network: Network, lp: LinkProperties) {
+                    if (!pinned) {
+                        val gw = lp.routes.firstOrNull { it.isDefaultRoute && it.hasGateway() }?.gateway
+                        if (gw != null && peer == null) {
+                            peer = gw
+                            BridgeState.peer = gw.hostAddress ?: "?"
+                        }
+                    }
+                    refreshLocal()
+                }
+
+                override fun onLost(network: Network) {
+                    if (boundNet == network) boundNet = null
+                    BridgeState.wifi = "señal perdida, reconectando..."
+                    BridgeState.wifiOk = false
+                    mainHandler.removeCallbacks(retryRequest)
+                    mainHandler.postDelayed(retryRequest, 6000)
+                }
+
+                override fun onUnavailable() {
+                    netCallback = null
+                    BridgeState.wifi = "no se encontró \"$hotspotSsid\", reintentando..."
+                    BridgeState.wifiOk = false
+                    mainHandler.removeCallbacks(retryRequest)
+                    mainHandler.postDelayed(retryRequest, 5000)
+                }
+            }
+            val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
+            cm.requestNetwork(req, cb)
+            netCallback = cb
+        } catch (e: Exception) {
+            BridgeState.wifi = "no se pudo pedir la red: ${e.message}"
+        }
+    }
+
     private fun releaseWifiNetwork() {
+        boundNet = null
         val cb = netCallback ?: return
         netCallback = null
         try {
             val cm = ctx.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
             cm.unregisterNetworkCallback(cb)
         } catch (e: Exception) { }
+    }
+
+    /** (Re)abre los sockets de audio y descubrimiento, atados a la red indicada si la hay. */
+    @Synchronized
+    private fun openSockets(network: Network?) {
+        val oldA = audioSocket
+        val oldH = helloSocket
+        audioSocket = null
+        helloSocket = null
+        try { oldA?.close() } catch (e: Exception) { }
+        try { oldH?.close() } catch (e: Exception) { }
+        if (!running) return
+
+        val a = DatagramSocket(null as SocketAddress?)
+        a.reuseAddress = true
+        network?.bindSocket(a)
+        a.bind(InetSocketAddress(AUDIO_PORT))
+        a.soTimeout = 500
+
+        val h = DatagramSocket(null as SocketAddress?)
+        h.reuseAddress = true
+        network?.bindSocket(h)
+        h.bind(InetSocketAddress(DISCOVERY_PORT))
+        h.broadcast = true
+        h.soTimeout = 500
+
+        audioSocket = a
+        helloSocket = h
     }
 
     // ---------------------------------------------------------------- ruta de audio
@@ -449,7 +556,6 @@ class Bridge(private val ctx: Context, private val onFatal: () -> Unit) {
         }
         rec.startRecording()
 
-        val socket = audioSocket ?: return
         val packet = ByteArray(MAGIC.size + FRAME_BYTES)
         System.arraycopy(MAGIC, 0, packet, 0, MAGIC.size)
 
@@ -466,28 +572,35 @@ class Bridge(private val ctx: Context, private val onFatal: () -> Unit) {
             }
             if (!running) break
             val p = peer
-            if (p != null && !BridgeState.muted) {
+            val s = audioSocket
+            if (p != null && s != null && !BridgeState.muted) {
                 try {
-                    socket.send(DatagramPacket(packet, packet.size, p, AUDIO_PORT))
+                    s.send(DatagramPacket(packet, packet.size, p, AUDIO_PORT))
                     BridgeState.tx++
                 } catch (e: Exception) {
-                    if (running) BridgeState.error = "Envío: ${e.message}"
+                    // con la red caída los envíos fallan: lo muestra la línea de Wi-Fi, no es un error
+                    if (running && !s.isClosed && BridgeState.wifiOk) BridgeState.error = "Envío: ${e.message}"
                 }
             }
         }
     }
 
     private fun receiveLoop() {
-        val socket = audioSocket ?: return
         val buf = ByteArray(MAGIC.size + FRAME_BYTES + 64)
         val dp = DatagramPacket(buf, buf.size)
         while (running) {
+            val socket = audioSocket
+            if (socket == null) {
+                Thread.sleep(100)
+                continue
+            }
             try {
                 dp.length = buf.size
                 socket.receive(dp)
                 if (dp.length == MAGIC.size + FRAME_BYTES && hasMagic(buf)) {
                     learnPeer(dp.address)
                     BridgeState.rx++
+                    BridgeState.lastRxMs = SystemClock.elapsedRealtime()
                     val frame = buf.copyOfRange(MAGIC.size, MAGIC.size + FRAME_BYTES)
                     if (!queue.offer(frame)) {
                         queue.poll()
@@ -497,8 +610,9 @@ class Bridge(private val ctx: Context, private val onFatal: () -> Unit) {
             } catch (e: SocketTimeoutException) {
                 // normal: seguimos esperando
             } catch (e: Exception) {
+                // un socket cerrado aquí es casi siempre un cambio de red: se reabre solo
                 if (running) {
-                    BridgeState.error = "Recepción: ${e.message}"
+                    if (!socket.isClosed && BridgeState.wifiOk) BridgeState.error = "Recepción: ${e.message}"
                     Thread.sleep(200)
                 }
             }
@@ -706,11 +820,15 @@ class Bridge(private val ctx: Context, private val onFatal: () -> Unit) {
     // ---------------------------------------------------------------- descubrimiento
 
     private fun discoveryLoop() {
-        val socket = helloSocket ?: return
         val buf = ByteArray(64)
         val dp = DatagramPacket(buf, buf.size)
         var lastSend = 0L
         while (running) {
+            val socket = helloSocket
+            if (socket == null) {
+                Thread.sleep(100)
+                continue
+            }
             val now = SystemClock.elapsedRealtime()
             if (now - lastSend >= 1000) {
                 lastSend = now
